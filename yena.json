@@ -1,6 +1,6 @@
 {
 	"name": "connector",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"category": "integration",
 	"description": "What the modules of the models share: chats, history, permissions, yena's console, module chats and logs",
 	"deviations": {
