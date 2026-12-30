@@ -22,7 +22,7 @@ export {isRecord, str, type ToolCall} from './map.js';
 export {cleanEnv, cleanParent, ensurePrivateDir, isInside, literal, modelPaths, presentDirs, runtimeVersion, uniq, type ModelPaths} from './paths.js';
 export {attachProvider, modelPlugin, type ModelEnv, type ModelModule} from './plugin.js';
 export {stopProcess, type AgentProcess, type Launch} from './process.js';
-export {createHub, createModelProvider, MAX_OPEN, MAX_WORKING, openSessions, TOO_MANY_OPEN, TOO_MANY_WORKING, type Hub, type ProviderDeps} from './provider.js';
+export {admitWorking, createHub, createModelProvider, openSessions, type Hub, type ProviderDeps} from './provider.js';
 export {createModelCommand} from './commands.js';
 export {
 	callSegments,

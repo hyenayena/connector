@@ -10,7 +10,7 @@ import {chatProvider, formatCarry, type ChatEvent, type ChatProfile, type ChatPr
 import {createKeys} from '../src/keys.js';
 import {modelPaths} from '../src/paths.js';
 import {modelPlugin} from '../src/plugin.js';
-import {createHub, createModelProvider, MAX_OPEN} from '../src/provider.js';
+import {createHub, createModelProvider} from '../src/provider.js';
 import {Store} from '../src/store.js';
 import {FakeAgent, fakeBridge, mcp, noopLog} from '../src/testing.js';
 import {textModel, type Complete, type TextRequest} from '../src/text.js';
@@ -268,11 +268,11 @@ test('every step of a turn is in the log, and the records of one turn share a tr
 	assert.ok(!JSON.stringify(lines).includes('private question'));
 });
 
-test('the chats of one provider are bounded, and a chat opens once', async () => {
+test('chats of one provider open side by side without a limit, and all of them close', async () => {
 	const m = plainModel();
 	const chats = [];
-	for (let i = 0; i < MAX_OPEN; i++) chats.push(await open(m.provider));
-	await assert.rejects(open(m.provider), /chats are open here, the most at once/);
+	for (let i = 0; i < 10; i++) chats.push(await open(m.provider));
+	assert.equal((await m.provider.running()).sessions.length, 10);
 	for (const c of chats) {
 		c.close();
 		await c.flush();

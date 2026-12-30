@@ -4,6 +4,7 @@ export {
 	carryRequest,
 	formatCarry,
 	isCarry,
+	chatLimit,
 	chatProvider,
 	checkImages,
 	clampChars,

@@ -22,6 +22,7 @@ import {
 	type ExtraCall,
 	type ToolScope,
 	type Workspace,
+	chatLimit,
 } from './deps/chat.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {gatherPolicy, TOOLS_OFF} from './gather.js';
@@ -55,11 +56,11 @@ const skillSources = (modules: SkillSources['modules']): Pick<SkillSources, 'mod
 
 export const createHub = (): Hub => ({open: new Map(), opening: new Set(), asking: undefined});
 
-/** The same for every model: chats of one provider open at once, and working at once. */
-export const MAX_OPEN = 8;
-export const MAX_WORKING = 4;
-export const TOO_MANY_OPEN = `${MAX_OPEN} chats are open here, the most at once; end one first`;
-export const TOO_MANY_WORKING = `${MAX_WORKING} chats are working right now, the most at once. Your message stays in the input; send it when one of them is done.`;
+/** Refuses one more turn past the user's limit of chats at work at once; there is none unless they set one. */
+export function admitWorking(working: number): void {
+	const most = chatLimit();
+	if (most !== undefined && working >= most) throw new Error(`${working} chats are working right now, the most you allow at once (Chat settings). Your message stays in the input; send it when one of them is done.`);
+}
 
 export const openSessions = (hub: Hub): AcpSession[] => [...hub.open.keys()].filter(s => s.state !== 'closed');
 
@@ -99,11 +100,7 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 	const isOpen = (id: string | undefined): boolean =>
 		id !== undefined && (openSessions(hub).some(s => s.sessionId === id) || [...hub.opening].some(o => o.resume === id));
 
-	const admitTurn = (): void => {
-		if (openSessions(hub).filter(s => s.state === 'running').length >= MAX_WORKING) {
-			throw new Error(TOO_MANY_WORKING);
-		}
-	};
+	const admitTurn = (): void => admitWorking(openSessions(hub).filter(s => s.state === 'running').length);
 
 	// The CLI copies the chat when it can; otherwise the copy is a new session that is told the conversation so far.
 	const forkFrom = (source: string, until: string | undefined): ForkFrom => {
@@ -394,7 +391,6 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 				forking = resume !== undefined && (req.fork === true || store.unsent(resume));
 				const model = req.model ?? (profile?.mainTier ? adapter.tiers?.[profile.mainTier] : undefined) ?? state.chatModel;
 				const busy = openSessions(hub).length + hub.opening.size;
-				if (busy >= MAX_OPEN) throw new Error(TOO_MANY_OPEN);
 				if (!forking && isOpen(resume)) throw new Error('This chat is already open');
 				if (busy === 0) adapter.idle?.();
 				if (resume !== undefined && !forking) opening.resume = resume;
