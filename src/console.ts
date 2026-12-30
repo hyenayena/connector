@@ -132,9 +132,11 @@ export function createConsoleTools(deps: ConsoleToolsDeps): ConsoleTools {
 		let buffered = 0;
 		let release: (() => void) | undefined;
 		let skip: string | undefined;
+		// The user may answer hours later: that time is not the commands'.
+		let waited = 0;
 		for (const raw of lines) {
 			const line = raw.trim();
-			const left = started + timeoutMs - now();
+			const left = started + waited + timeoutMs - now();
 			if (skip === undefined && signal.aborted) skip = 'not run: the call was aborted';
 			if (skip === undefined && left < 1000) skip = 'not run: the batch ran out of time';
 			if (skip !== undefined) {
@@ -147,7 +149,15 @@ export function createConsoleTools(deps: ConsoleToolsDeps): ConsoleTools {
 			} else {
 				try {
 					release ??= deps.hold?.();
-					const {confirm, notes = []} = deps.line(line, signal);
+					const {confirm: ask, notes = []} = deps.line(line, signal);
+					const confirm: typeof ask = async req => {
+						const asked = now();
+						try {
+							return await ask(req);
+						} finally {
+							waited += now() - asked;
+						}
+					};
 					const result = await bridge.run({line, caller: 'yena', confirm, timeoutMs: left, signal});
 					outcome = {line, status: result.status, text: [shown(result, () => buffered++), ...notes].join('\n')};
 				} catch (err) {
