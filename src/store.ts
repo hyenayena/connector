@@ -1,8 +1,10 @@
-import {appendFileSync, mkdirSync, readFileSync, readdirSync, statSync} from 'node:fs';
+import {appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync} from 'node:fs';
 import path from 'node:path';
 import type {Logger} from '../../../src/api.js';
 import type {DetailLine, HistoryMessage, PromptEntry, SessionSummary} from './deps/chat.js';
 import {noopLog, writeFileAtomicSync} from './deps/host.js';
+import {saidText, type SeedMessage} from './seed.js';
+import {segmentsOf, SegmentStore, settled, viewOf, type SegmentSource, type SegmentTurn} from './segments.js';
 
 // yena's own record of a model's chats: each CLI keeps its sessions in a shape of its own, so the list, history and
 // titles the chat shows come from here.
@@ -21,23 +23,35 @@ const MAX_TITLE = 80;
 export const NOT_IN_RECORD = 'That message is not in the record of the chat';
 
 type Entry =
-	| {t: number; role: 'user'; text: string; uuid: string}
+	// `carry`: the chat before in short, which went with the message unseen (`chat new --carry`).
+	| {t: number; role: 'user'; text: string; uuid: string; carry?: string}
 	| {t: number; role: 'assistant'; text: string}
 	| {t: number; role: 'title'; text: string}
-	| {t: number; role: 'end'; outcome: string}
+	// `used`: how large the context was then.
+	| {t: number; role: 'end'; outcome: string; used?: number}
 	// Which instructions the chat has.
 	| {t: number; role: 'instructions'; mark: string}
 	// The messages above come from the chat this one was forked from; the model has not been told them yet.
-	| {t: number; role: 'fork'};
+	| {t: number; role: 'fork'}
+	// The messages the model's session does not have: segments that were folded or deleted when it began.
+	| {t: number; role: 'out'; uuids: string[]};
+
+type Turn = SegmentTurn & {said: SeedMessage[]};
+
+const lines = (all: readonly Entry[]): string => all.map(e => `${JSON.stringify(e)}\n`).join('');
 
 const missing = (err: unknown): boolean => (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
 
 export class Store {
+	readonly segments: SegmentStore;
+
 	constructor(
 		private readonly stateFile: string,
 		private readonly historyDir: string,
 		private readonly log: Logger = noopLog,
-	) {}
+	) {
+		this.segments = new SegmentStore(path.join(path.dirname(historyDir), 'segments'), log);
+	}
 
 	// Nothing there yet is the usual start; anything else would look to the user like a chat that vanished.
 	private unread(what: string, err: unknown): void {
@@ -79,16 +93,16 @@ export class Store {
 		appendFileSync(this.file(id), `${JSON.stringify(entry)}\n`, {mode: 0o600});
 	}
 
-	user(id: string, text: string, uuid: string): void {
-		this.append(id, {t: Date.now(), role: 'user', text: text.slice(0, MAX_LINE_TEXT), uuid});
+	user(id: string, text: string, uuid: string, carry?: string): void {
+		this.append(id, {t: Date.now(), role: 'user', text: text.slice(0, MAX_LINE_TEXT), uuid, ...(carry !== undefined && {carry})});
 	}
 
 	assistant(id: string, text: string): void {
 		this.append(id, {t: Date.now(), role: 'assistant', text: text.slice(0, MAX_LINE_TEXT)});
 	}
 
-	end(id: string, outcome: string): void {
-		this.append(id, {t: Date.now(), role: 'end', outcome});
+	end(id: string, outcome: string, used?: number): void {
+		this.append(id, {t: Date.now(), role: 'end', outcome, ...(used !== undefined && {used})});
 	}
 
 	rename(id: string, title: string): void {
@@ -109,16 +123,118 @@ export class Store {
 	// has the conversation already (its CLI copied it).
 	fork(source: string, id: string, until?: string, told = false): void {
 		const all = this.entries(source);
-		let end = all.length;
-		if (until !== undefined) {
-			const at = all.findIndex(e => e.role === 'user' && e.uuid === until);
-			if (at < 0) throw new Error(NOT_IN_RECORD);
-			const next = all.findIndex((e, i) => i > at && e.role === 'user');
-			if (next >= 0) end = next;
-		}
+		const end = this.endOf(all, until);
 		const named = all.slice(end).filter(e => e.role === 'title').at(-1);
-		const kept: Entry[] = [...all.slice(0, end).filter(e => e.role !== 'fork'), ...(named ? [named] : []), ...(told ? [] : [{t: Date.now(), role: 'fork' as const}])];
-		writeFileAtomicSync(this.file(id), kept.map(e => `${JSON.stringify(e)}\n`).join(''));
+		const kept: Entry[] = [...all.slice(0, end), ...(named ? [named] : [])];
+		this.segments.carry(source, id, true);
+		writeFileAtomicSync(this.file(id), lines(told ? kept : this.begun(kept, id)));
+	}
+
+	/** The chat goes on in a new session of the model, which is told what `seed` gives. */
+	renew(id: string, next: string): void {
+		const all = this.entries(id);
+		this.segments.carry(id, next, false);
+		writeFileAtomicSync(this.file(next), lines(this.begun(all, next)));
+		if (next !== id) rmSync(this.file(id), {force: true});
+		if (this.read().lastSessionId === id) this.update({lastSessionId: next});
+	}
+
+	private endOf(all: readonly Entry[], until: string | undefined): number {
+		if (until === undefined) return all.length;
+		const at = all.findIndex(e => e.role === 'user' && e.uuid === until);
+		if (at < 0) throw new Error(NOT_IN_RECORD);
+		const next = all.findIndex((e, i) => i > at && e.role === 'user');
+		return next < 0 ? all.length : next;
+	}
+
+	// What was said, without the marks of the sessions it was said in.
+	private untold(all: readonly Entry[]): Entry[] {
+		return all.filter(e => e.role !== 'fork' && e.role !== 'out');
+	}
+
+	// The record of a session that begins with what `said` gives. What was deleted is not in it any more.
+	private begun(entries: readonly Entry[], id: string): Entry[] {
+		const all = this.untold(entries);
+		const state = this.segments.read(id);
+		const {hidden, gone} = viewOf(segmentsOf(this.turnsOf(all), state?.marks ?? []));
+		if (state) this.segments.write(id, settled(state, gone));
+		for (const uuid of gone) hidden.delete(uuid);
+		return [...this.without(all, gone), {t: Date.now(), role: 'fork'}, ...(hidden.size > 0 ? [{t: Date.now(), role: 'out' as const, uuids: [...hidden]}] : [])];
+	}
+
+	private without(all: readonly Entry[], gone: ReadonlySet<string>): Entry[] {
+		if (gone.size === 0) return [...all];
+		const first = all.find(e => e.role === 'user');
+		// A chat without a name is called by its first message.
+		const name: Entry[] = first?.role === 'user' && gone.has(first.uuid) && !all.some(e => e.role === 'title') ? [{t: first.t, role: 'title', text: this.nameOf(first.text)}] : [];
+		let out = false;
+		let cut = false;
+		return [
+			...name,
+			...all.flatMap((e): Entry[] => {
+				if (e.role === 'user') out = gone.has(e.uuid);
+				if (out && e.role !== 'title' && e.role !== 'instructions') return ((cut = true), []);
+				if (e.role !== 'end' || !cut) return [e];
+				// The size of the context counts from the turn before, which is gone.
+				cut = false;
+				return [{t: e.t, role: 'end', outcome: e.outcome}];
+			}),
+		];
+	}
+
+	private nameOf(text: string): string {
+		return text.replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE);
+	}
+
+	private turnsOf(all: readonly Entry[]): Turn[] {
+		const last = all.filter(e => e.role === 'out').at(-1);
+		const out = new Set(last?.role === 'out' && Array.isArray(last.uuids) ? last.uuids : []);
+		const turns: Turn[] = [];
+		let used: number | undefined;
+		for (const e of all) {
+			const turn = turns.at(-1);
+			if (e.role === 'user') turns.push({uuid: e.uuid, text: e.text, tokens: (e.text.length + (e.carry?.length ?? 0)) / 4, out: out.has(e.uuid), said: [...(e.carry === undefined ? [] : [{role: 'note' as const, text: e.carry}]), {role: 'user', text: e.text}]});
+			else if (e.role === 'assistant' && turn) {
+				turn.tokens += e.text.length / 4;
+				turn.said.push({role: 'assistant', text: e.text});
+			} else if (e.role === 'fork') used = undefined;
+			else if (e.role === 'end') {
+				// What its tools gave back is not in the record, but it is in the context.
+				if (turn && used !== undefined && e.used !== undefined) turn.tokens = Math.max(turn.tokens, e.used - used);
+				used = e.used;
+			}
+		}
+		return turns;
+	}
+
+	/** The chat for its segments. */
+	source(id: string): SegmentSource {
+		return {
+			turns: () => this.turnsOf(this.entries(id)),
+			text: uuids => saidText(this.turnsOf(this.entries(id)).filter(t => uuids.includes(t.uuid)).flatMap(t => t.said)),
+		};
+	}
+
+	/** The chat for a model that has not seen it: all of it, or up to the end of the turn that prompt `until` began. */
+	said(id: string, until?: string): SeedMessage[] {
+		const all = this.entries(id);
+		const turns = this.turnsOf(all.slice(0, this.endOf(all, until)));
+		const {hidden, stubs} = viewOf(segmentsOf(turns, this.segments.read(id)?.marks ?? []));
+		const notes = new Map(stubs.map(s => [s.at, s.text]));
+		return turns.flatMap(t => [...(notes.has(t.uuid) ? [{role: 'note' as const, text: notes.get(t.uuid)!}] : []), ...(hidden.has(t.uuid) ? [] : t.said)]);
+	}
+
+	/** Where a prompt stands in the model's session, which may have begun in the middle of the chat. */
+	promptAt(id: string, uuid: string): {index: number; total: number} | undefined {
+		const all = this.entries(id);
+		const own = all.slice(all.map(e => e.role).lastIndexOf('fork') + 1).filter(e => e.role === 'user');
+		const index = own.findIndex(e => e.role === 'user' && e.uuid === uuid);
+		return index < 0 ? undefined : {index, total: own.length};
+	}
+
+	/** When the model last answered. */
+	answeredAt(id: string): number | undefined {
+		return this.entries(id).filter(e => e.role === 'end').at(-1)?.t;
 	}
 
 	// A fork nobody has written in yet: the model's own session of it is empty.
@@ -157,7 +273,7 @@ export class Store {
 		const named = all.filter(e => e.role === 'title').at(-1);
 		if (named && named.role === 'title') return named.text;
 		const first = all.find(e => e.role === 'user');
-		return first && first.role === 'user' ? first.text.replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE) : undefined;
+		return first && first.role === 'user' ? this.nameOf(first.text) : undefined;
 	}
 
 	history(id: string, limit?: number, until?: string): HistoryMessage[] {

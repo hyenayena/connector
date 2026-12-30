@@ -1,6 +1,9 @@
 export {
 	FOLLOW_UP_CONTEXT,
 	BASH_REVIEW_MAX,
+	carryRequest,
+	formatCarry,
+	isCarry,
 	chatProvider,
 	checkImages,
 	clampChars,
@@ -31,6 +34,7 @@ export {
 	type Abilities,
 	type AskEnv,
 	type AuditEntry,
+	type CarryLine,
 	type ChatEvent,
 	type ChatFile,
 	type ChatImage,

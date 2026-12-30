@@ -18,6 +18,7 @@ import {
 	type ToolResult,
 } from './console.js';
 import {
+	isCarry,
 	checkImages,
 	clampChars,
 	TurnStats,
@@ -45,6 +46,7 @@ import type {AcpSessionOptions} from './session/options.js';
 import {promptBlocks, type PromptBlock} from './session/prompt.js';
 import {Questions} from './session/questions.js';
 import {commandRequest, editRequest, toolRequest, whyAsked} from './session/requests.js';
+import {SEGMENTS_TOOL} from './segments.js';
 import {SKILL_TOOL} from './skills.js';
 import {TABLE_SERVER, type Table} from './table.js';
 
@@ -114,6 +116,8 @@ export class AcpSession implements ChatSession {
 	// Console commands the user allowed for the rest of the chat.
 	private readonly approved = new Set<string>();
 	private seed: string | undefined;
+	// The session whose chat goes on in a new one.
+	private renewing: string | undefined;
 	// The standing instructions as read at the last start, and the marks of those the chat has and its record names.
 	private rules: string | undefined;
 	private given: string | undefined;
@@ -221,7 +225,7 @@ export class AcpSession implements ChatSession {
 		const server = table
 			? await startConsoleServer({name: TABLE_SERVER, tools: table.tools, call: (name, args, signal) => this.traced(() => this.tableCall(table, name, args, signal)), log: this.opts.log})
 			: this.consoleTools
-				? await startConsoleServer({name: consoleServerName(), tools: consoleToolSpecs(this.opts.instructionsFile && this.alias, this.opts.skills?.list()), call: (name, args, signal) => this.traced(() => this.consoleCall(name, args, signal)), log: this.opts.log})
+				? await startConsoleServer({name: consoleServerName(), tools: consoleToolSpecs(this.opts.instructionsFile && this.alias, this.opts.skills?.list(), this.opts.segments !== undefined), call: (name, args, signal) => this.traced(() => this.consoleCall(name, args, signal)), log: this.opts.log})
 				: undefined;
 		if (this.isClosed()) {
 			server?.close();
@@ -308,7 +312,13 @@ export class AcpSession implements ChatSession {
 				result = await call('session/new', base);
 				const id = sessionIdOf(result, name);
 				this.sessionId = id;
-				if (this.seed !== undefined) this.opts.hooks?.forked?.(id);
+				if (this.renewing !== undefined) {
+					this.opts.hooks?.renewed?.(this.renewing, id);
+					this.renewing = undefined;
+					// A new session starts with the instructions as they are now.
+					this.given = markOf(rules);
+					this.recorded = undefined;
+				} else if (this.seed !== undefined) this.opts.hooks?.forked?.(id);
 			}
 			if (server) await Promise.race([server.listed, new Promise<void>(r => setTimeout(r, this.opts.toolsWaitMs ?? TOOLS_WAIT_MS).unref())]);
 			this.rules = rules;
@@ -392,6 +402,7 @@ export class AcpSession implements ChatSession {
 		checkImages(images);
 		const plain = opts.command === true || text.startsWith('/');
 		const blocks = promptBlocks(this.opts.dialect?.prompt?.(text) ?? text, images, plain ? {} : opts);
+		if (!plain) this.renew();
 		const seeded = !plain && this.seed !== undefined;
 		if (seeded) blocks.unshift({type: 'text', text: this.seed!});
 		this.title ??= clampChars(text.replace(/\s+/g, ' ').trim(), 60) || undefined;
@@ -404,14 +415,39 @@ export class AcpSession implements ChatSession {
 		const turn = this.turn;
 		const begin = (): void => {
 			turn.traced = AsyncLocalStorage.snapshot();
-			void this.runTurn(blocks, text, plain);
+			void this.runTurn(blocks, text, plain, plain || !opts.context || !isCarry(opts.context) ? undefined : opts.context);
 		};
 		// Every record of the turn has one trace id, so that a failure is found by it.
 		if (this.opts.log.trace) this.opts.log.trace(begin, 'new');
 		else begin();
 	}
 
-	private async runTurn(prompt: PromptBlock[], text: string, plain: boolean): Promise<void> {
+	// Segments that were folded, unfolded or deleted: a CLI cannot take anything out of its session, so the chat goes on in a
+	// new one that is told the rest.
+	private renew(): void {
+		const id = this.sessionId;
+		if (id === undefined || this.starting || this.seed !== undefined || this.fork) return;
+		let seed: string | undefined;
+		try {
+			seed = this.opts.segments?.renew(id, this.context);
+		} catch (err) {
+			this.opts.log.warn('segments not taken over', {err});
+		}
+		if (seed === undefined) return;
+		this.opts.log.info('chat goes on in a new session', {session: id, chars: seed.length});
+		this.seed = seed;
+		this.renewing = id;
+		this.context = undefined;
+		const {proc, conn} = this;
+		this.conn = undefined;
+		this.proc = undefined;
+		this.console?.close();
+		this.console = undefined;
+		if (proc) this.stop(proc);
+		conn?.end();
+	}
+
+	private async runTurn(prompt: PromptBlock[], text: string, plain: boolean, carry: string | undefined): Promise<void> {
 		let outcome: TurnOutcome = 'error';
 		let error: string | undefined;
 		let usage: TurnUsage | undefined;
@@ -419,7 +455,7 @@ export class AcpSession implements ChatSession {
 		try {
 			await this.start();
 			const sessionId = this.sessionId!;
-			this.opts.hooks?.user?.(sessionId, text);
+			this.opts.hooks?.user?.(sessionId, text, carry);
 			this.opts.log.info('turn started', {session: sessionId, ...(this.model !== undefined && {model: this.model}), mode: this.mode, blocks: prompt.length, chars: text.length});
 			const mark = markOf(this.rules);
 			const changed = this.opts.instructions !== undefined && !plain && mark !== this.given;
@@ -462,7 +498,7 @@ export class AcpSession implements ChatSession {
 		this.ui({kind: 'result', ok: outcome === 'ok', subtype: outcome, ...(error !== undefined && {errors: [error]}), ...(this.sessionId && {sessionId: this.sessionId})});
 		const summary = turn.stats.finish(this.now() - turn.startedAt, 0);
 		this.opts.log.info('turn ended', {outcome, ms: summary.durationMs, tools: summary.tools});
-		if (this.sessionId) this.opts.hooks?.turnEnd?.(this.sessionId, outcome);
+		if (this.sessionId) this.opts.hooks?.turnEnd?.(this.sessionId, outcome, this.context?.used);
 		this.emit({type: 'turn-end', outcome, ...(error !== undefined && {error}), summary: {...summary, outputTokens: usage?.output ?? 0}, ...(usage && {usage})});
 		if (this.state !== 'closed') this.setState('idle');
 	}
@@ -556,6 +592,7 @@ export class AcpSession implements ChatSession {
 		this.busy++;
 		try {
 			if (name === SKILL_TOOL) return callSkill(this.opts.skills, args);
+			if (name === SEGMENTS_TOOL) return this.opts.segments!.call(this.sessionId!, args);
 			return name === EDIT_TOOL ? await this.editInstructions(args, signal) : await this.consoleTools.call(name, args, signal);
 		} finally {
 			this.busy--;
@@ -675,6 +712,7 @@ export class AcpSession implements ChatSession {
 		this.said = [];
 		this.fork = undefined;
 		this.seed = undefined;
+		this.renewing = undefined;
 		this.model = undefined;
 		this.title = undefined;
 		this.plan = [];
