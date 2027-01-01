@@ -1,6 +1,7 @@
 import type {CommandBridge, Logger} from '../../../../src/api.js';
 import type {Dialect, ImageStore, Rec} from '../adapter.js';
 import type {Judge} from '../auto.js';
+import type {ToolResult} from '../console.js';
 import type {ChatMode, ModelTool, ToolRequest, TurnOutcome} from '../deps/chat.js';
 import type {InstructionsFile} from '../instructions.js';
 import type {AgentProcess, Launch} from '../process.js';
@@ -10,12 +11,15 @@ import type {Table} from '../table.js';
 export type SessionHooks = {
 	// The chat went on under a new id, as a copy of the one it was forked from.
 	forked?(sessionId: string): void;
+	// The chat goes on in a new session of the model, told what is left of it.
+	renewed?(from: string, sessionId: string): void;
 	session?(sessionId: string, model: string | undefined): void;
-	user?(sessionId: string, text: string): void;
+	/** `carry`: the chat before in short, when it went with the message. */
+	user?(sessionId: string, text: string, carry?: string): void;
 	assistant?(sessionId: string, text: string): void;
 	// The chat has these instructions now (their mark).
 	instructions?(sessionId: string, mark: string): void;
-	turnEnd?(sessionId: string, outcome: TurnOutcome): void;
+	turnEnd?(sessionId: string, outcome: TurnOutcome, used: number | undefined): void;
 };
 
 export type AcpSessionOptions = {
@@ -46,6 +50,11 @@ export type AcpSessionOptions = {
 	fork?: {source: string; keep?: number; total: number};
 	// The chat this one continues, as text, for one that does not: it goes before the first message of a new session.
 	seed?: string;
+	// The segments of the chat: the tool, and what a new session is told when the changes are to be taken over now.
+	segments?: {
+		call(sessionId: string, args: Rec): ToolResult;
+		renew(sessionId: string, context: {used: number; limit?: number} | undefined): string | undefined;
+	};
 	// Where a prompt of the chat stands in yena's record.
 	promptAt?: (sessionId: string, uuid: string) => {index: number; total: number} | undefined;
 	// Auto mode: what looks at an action first, and what it may not decide.

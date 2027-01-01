@@ -4,6 +4,7 @@ import type {ChatKind, ChatPolicy, ModelAdapter, Prepared, SignIn, Tier} from '.
 import {Aside} from './aside.js';
 import {createJudge, JUDGE_TIMEOUT_MS, judgePrompt} from './auto.js';
 import {
+	carryRequest,
 	isFollowUp,
 	isInteractive,
 	makeReveal,
@@ -21,13 +22,15 @@ import {
 	type ExtraCall,
 	type ToolScope,
 	type Workspace,
+	chatLimit,
 } from './deps/chat.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {gatherPolicy, TOOLS_OFF} from './gather.js';
 import {instructionsToEdit, readInstructions} from './instructions.js';
 import {editableIn, ensurePrivateDir, userDecides} from './paths.js';
 import {seedText} from './seed.js';
-import {AcpSession} from './session.js';
+import {AcpSession, type AcpSessionOptions} from './session.js';
+import {callSegments, pendingOf, segmentsOf, takesOver, viewOf} from './segments.js';
 import {createSkills, type SkillSources} from './skills.js';
 import {isModelId, NOT_IN_RECORD, type Store} from './store.js';
 import {checkTools, createTable} from './table.js';
@@ -53,18 +56,21 @@ const skillSources = (modules: SkillSources['modules']): Pick<SkillSources, 'mod
 
 export const createHub = (): Hub => ({open: new Map(), opening: new Set(), asking: undefined});
 
-/** The same for every model: chats of one provider open at once, and working at once. */
-export const MAX_OPEN = 8;
-export const MAX_WORKING = 4;
-export const TOO_MANY_OPEN = `${MAX_OPEN} chats are open here, the most at once; end one first`;
-export const TOO_MANY_WORKING = `${MAX_WORKING} chats are working right now, the most at once. Your message stays in the input; send it when one of them is done.`;
+/** Refuses one more turn past the user's limit of chats at work at once; there is none unless they set one. */
+export function admitWorking(working: number): void {
+	const most = chatLimit();
+	if (most !== undefined && working >= most) throw new Error(`${working} chats are working right now, the most you allow at once (Chat settings). Your message stays in the input; send it when one of them is done.`);
+}
 
 export const openSessions = (hub: Hub): AcpSession[] => [...hub.open.keys()].filter(s => s.state !== 'closed');
 
 const ASK_THERE = 'That chat is open; ask there, or start a new one';
 const ASK_TIMEOUT_MS = 5 * 60 * 1000;
 const ASIDE_IDLE_MS = 10 * 60 * 1000;
+const SUMMARY_TIMEOUT_MS = 2 * 60 * 1000;
 const AGENT_TIMEOUT_MS = 3 * 60 * 1000;
+// Vendors keep a chat in their cache for minutes and do not promise how many.
+const COLD_MS = 30 * 60 * 1000;
 
 /** The chat a new one copies: all of it, or up to and with prompt `until`. */
 type ForkFrom = {source: string; until?: string; seed: string} | {source: string; until?: string; fork: {source: string; keep?: number; total: number}};
@@ -94,26 +100,38 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 	const isOpen = (id: string | undefined): boolean =>
 		id !== undefined && (openSessions(hub).some(s => s.sessionId === id) || [...hub.opening].some(o => o.resume === id));
 
-	const admitTurn = (): void => {
-		if (openSessions(hub).filter(s => s.state === 'running').length >= MAX_WORKING) {
-			throw new Error(TOO_MANY_WORKING);
-		}
-	};
-
-	const promptAt = (id: string, uuid: string): {index: number; total: number} | undefined => {
-		const all = store.prompts(id);
-		const index = all.findIndex(p => p.uuid === uuid);
-		return index < 0 ? undefined : {index, total: all.length};
-	};
+	const admitTurn = (): void => admitWorking(openSessions(hub).filter(s => s.state === 'running').length);
 
 	// The CLI copies the chat when it can; otherwise the copy is a new session that is told the conversation so far.
 	const forkFrom = (source: string, until: string | undefined): ForkFrom => {
 		const prompts = store.prompts(source);
-		const at = until === undefined ? prompts.length - 1 : prompts.findIndex(p => p.uuid === until);
-		if (until !== undefined && at < 0) throw new Error(NOT_IN_RECORD);
+		const last = until ?? prompts.at(-1)?.uuid;
+		if (until !== undefined && !prompts.some(p => p.uuid === until)) throw new Error(NOT_IN_RECORD);
 		const base = {source, ...(until !== undefined && {until})};
-		if (dialect?.copy) return {...base, fork: {source, total: prompts.length, ...(until !== undefined && {keep: at + 1})}};
-		return {...base, seed: seedText(store.history(source, undefined, prompts[at + 1]?.uuid))};
+		// The CLI has only what was said since its session began, and nothing of a chat that was not told to it yet.
+		const at = last === undefined ? undefined : store.promptAt(source, last);
+		if (dialect?.copy && (at || last === undefined)) return {...base, fork: {source, total: at?.total ?? 0, ...(at && until !== undefined && {keep: at.index + 1})}};
+		return {...base, seed: seedText(store.said(source, until))};
+	};
+
+	const segments: AcpSessionOptions['segments'] = {
+		call: (id, args) => {
+			const result = callSegments(args, {source: store.source(id), state: store.segments.read(id), save: state => store.segments.write(id, state)});
+			log.info('segments', {action: String(args['action']).slice(0, 10), ok: result.isError !== true});
+			return result;
+		},
+		renew: (id, context) => {
+			const state = store.segments.read(id);
+			if (!state) return undefined;
+			const turns = store.source(id).turns();
+			const {hidden, gone} = viewOf(segmentsOf(turns, state.marks));
+			const {leaves, returns} = pendingOf(turns, hidden);
+			if (leaves === 0 && returns === 0 && gone.size === 0) return undefined;
+			const answered = store.answeredAt(id);
+			const cold = answered === undefined || Date.now() - answered > COLD_MS;
+			if (!takesOver({force: state.force === true, cold, leaves, ...(context && {context: context.used, ...(context.limit !== undefined && {limit: context.limit})})})) return undefined;
+			return seedText(store.said(id));
+		},
 	};
 
 	const policyFor = async (req: SessionRequest): Promise<ChatPolicy> => {
@@ -219,22 +237,24 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 			...(toEdit && {instructionsFile: toEdit}),
 			...(skills && {skills}),
 			...(kind !== 'ask' && {admitTurn}),
-			promptAt,
+			promptAt: (id, uuid) => store.promptAt(id, uuid),
+			...(works && record && {segments}),
 			hooks: {
+				renewed: (old, id) => store.renew(old, id),
 				forked: id => from && store.fork(from.source, id, from.until, 'fork' in from),
 				session: (id, model) => {
 					if (!record || profile) return;
 					if (req.resume || from) goBackTo(id);
 					if (model && isModelId(model)) store.update({lastModel: model});
 				},
-				user: (id, text) => {
+				user: (id, text, carry) => {
 					if (!record) return;
-					store.user(id, text, randomUUID());
+					store.user(id, text, randomUUID(), carry);
 					if (!profile) goBackTo(id);
 				},
 				assistant: (id, text) => record && store.assistant(id, text),
 				instructions: (id, mark) => record && store.setInstructions(id, mark),
-				turnEnd: (id, outcome) => record && store.end(id, outcome),
+				turnEnd: (id, outcome, used) => record && store.end(id, outcome, used),
 			},
 		});
 		return {session, sandboxed: prepared.sandboxed, cleanup: () => prepared.close?.()};
@@ -295,6 +315,41 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 		}
 	};
 
+	/** The chat in short, by the light model in a process without tools. */
+	const summarize: NonNullable<ChatProvider['summarize']> = async (id, {origin, signal}) => {
+		const ask = carryRequest(store.said(id));
+		if (!ask) return undefined;
+		const signIn = await adapter.signIn(!isInteractive(origin));
+		let prepared: Prepared | undefined;
+		let aside: Aside | undefined;
+		try {
+			const {chatModel, lastModel} = store.read();
+			const model = adapter.tiers?.light ?? chatModel ?? lastModel;
+			prepared = await adapter.prepare(signIn, {kind: 'ask', cwd: paths.projectDir, policy: TOOLS_OFF, notice: () => undefined, instructions: () => undefined});
+			const second = prepared;
+			aside = new Aside({
+				name,
+				open: () => {
+					ensurePrivateDir(paths.asideDir);
+					return second.second({system: ask.system, ...(model !== undefined && {model})});
+				},
+				...(dialect?.checkHello && {checkHello: dialect.checkHello}),
+				auth: signIn.auth,
+				remembers: false,
+				idleMs: ASIDE_IDLE_MS,
+				timeoutMs: SUMMARY_TIMEOUT_MS,
+				redact,
+				log,
+				used: usage => noteUsage({...usage, provider: adapter.id, purpose: 'carry', session: id, ...(model !== undefined && {model})}),
+			});
+			return scrub(await aside.ask(ask.prompt, signal));
+		} finally {
+			aside?.close();
+			prepared?.close?.();
+			signIn.close?.();
+		}
+	};
+
 	const provider: ChatProvider = {
 		id: adapter.id,
 		label: adapter.label,
@@ -336,7 +391,6 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 				forking = resume !== undefined && (req.fork === true || store.unsent(resume));
 				const model = req.model ?? (profile?.mainTier ? adapter.tiers?.[profile.mainTier] : undefined) ?? state.chatModel;
 				const busy = openSessions(hub).length + hub.opening.size;
-				if (busy >= MAX_OPEN) throw new Error(TOO_MANY_OPEN);
 				if (!forking && isOpen(resume)) throw new Error('This chat is already open');
 				if (busy === 0) adapter.idle?.();
 				if (resume !== undefined && !forking) opening.resume = resume;
@@ -464,6 +518,8 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 				hub.asking = undefined;
 			}
 		},
+
+		summarize,
 
 		validModel: isModelId,
 	};

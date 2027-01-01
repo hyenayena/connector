@@ -18,6 +18,7 @@ No provider has an advantage. The limits, the origins, the console questions and
 | Read | When you need |
 |---|---|
 | [docs/adapter.md](docs/adapter.md) | To add a model: over ACP, or one that only writes text |
+| [docs/segments.md](docs/segments.md) | To know how the model divides a long chat, folds and deletes parts of it |
 | [docs/logs.md](docs/logs.md) | To find why something failed |
 
 ## What it does
@@ -29,6 +30,7 @@ No provider has an advantage. The limits, the origins, the console questions and
 | The record: history, titles, state | `store.ts`, `seed.ts`, `images.ts` |
 | What a chat may touch | `gather.ts`, `paths.ts` |
 | yena's console as tools | `console.ts` |
+| Segments of a chat | `segments.ts` |
 | Auto mode | `auto.ts`, `aside.ts` |
 | Module chats (clan) | `table.ts`, `aside.ts` |
 | `YENA.md` and skills | `instructions.ts`, `skills.ts` |

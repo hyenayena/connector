@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {request} from 'node:http';
 import {test} from 'node:test';
-import type {CommandBridge} from '../../../src/api.js';
+import type {CommandBridge, CommandRunRequest} from '../../../src/api.js';
 import {alwaysAsk, consoleServerName, consoleToolSpecs, createConsoleTools, neverAlways, startConsoleServer, type ConsoleServer} from '../src/console.js';
 import {fakeBridge, mcp, noopLog, tick} from '../src/testing.js';
 
@@ -147,4 +147,21 @@ test('a call ends when the CLI goes away, cancels it or the turn is interrupted'
 	} finally {
 		server.close();
 	}
+});
+
+test('the time the user takes to answer is not the commands\'', async () => {
+	let clock = 0;
+	const left: (number | undefined)[] = [];
+	const bridge = {
+		list: () => [],
+		run: async (req: CommandRunRequest) => {
+			left.push(req.timeoutMs);
+			await req.confirm!({line: req.line, command: req.line, caller: 'yena'});
+			clock += 1000;
+			return {status: 'ok' as const, output: '', truncated: false, ms: 1};
+		},
+	};
+	const tools = createConsoleTools({bridge, redact: s => s, log: noopLog, now: () => clock, timeoutMs: 10_000, line: () => ({confirm: async () => ((clock += 86_400_000), true)})});
+	await tools.call('run_command', {commands: ['a', 'b', 'c']}, new AbortController().signal);
+	assert.deepEqual(left, [10_000, 9000, 8000]);
 });

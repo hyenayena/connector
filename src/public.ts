@@ -22,8 +22,25 @@ export {isRecord, str, type ToolCall} from './map.js';
 export {cleanEnv, cleanParent, ensurePrivateDir, isInside, literal, modelPaths, presentDirs, runtimeVersion, uniq, type ModelPaths} from './paths.js';
 export {attachProvider, modelPlugin, type ModelEnv, type ModelModule} from './plugin.js';
 export {stopProcess, type AgentProcess, type Launch} from './process.js';
-export {createHub, createModelProvider, MAX_OPEN, MAX_WORKING, openSessions, TOO_MANY_OPEN, TOO_MANY_WORKING, type Hub, type ProviderDeps} from './provider.js';
+export {admitWorking, createHub, createModelProvider, openSessions, type Hub, type ProviderDeps} from './provider.js';
 export {createModelCommand} from './commands.js';
+export {
+	callSegments,
+	pendingOf,
+	segmentsOf,
+	segmentsSpec,
+	SEGMENTS_TOOL,
+	SegmentStore,
+	settled,
+	takesOver,
+	UNFOLDED_AGAIN,
+	UNFOLDED_MARK,
+	viewOf,
+	type Segment,
+	type SegmentSource,
+	type SegmentState,
+	type SegmentTurn,
+} from './segments.js';
 export {SKILL_TOOL, type Skills} from './skills.js';
 export {alwaysAsk, commandKey, CONSOLE_TOOLS, createConsoleTools, neverAlways, type ConsoleTools, type LineRun, type ToolResult} from './console.js';
 export {loadProjectAccess, type ProjectAccess, type ProjectAccessReader} from './deps/project.js';

@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {mkdtempSync, mkdirSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import type {Credentials, LogFields, Logger} from '../../../src/api.js';
 import type {ModelAdapter, SignIn} from '../src/adapter.js';
-import {chatProvider, type ChatEvent, type ChatProfile, type ChatProvider, type ChatSession, type OpenEnv} from '../src/deps/chat.js';
+import {chatProvider, formatCarry, type ChatEvent, type ChatProfile, type ChatProvider, type ChatSession, type OpenEnv} from '../src/deps/chat.js';
 import {createKeys} from '../src/keys.js';
 import {modelPaths} from '../src/paths.js';
 import {modelPlugin} from '../src/plugin.js';
-import {createHub, createModelProvider, MAX_OPEN} from '../src/provider.js';
+import {createHub, createModelProvider} from '../src/provider.js';
 import {Store} from '../src/store.js';
 import {FakeAgent, fakeBridge, mcp, noopLog} from '../src/testing.js';
 import {textModel, type Complete, type TextRequest} from '../src/text.js';
@@ -268,11 +268,11 @@ test('every step of a turn is in the log, and the records of one turn share a tr
 	assert.ok(!JSON.stringify(lines).includes('private question'));
 });
 
-test('the chats of one provider are bounded, and a chat opens once', async () => {
+test('chats of one provider open side by side without a limit, and all of them close', async () => {
 	const m = plainModel();
 	const chats = [];
-	for (let i = 0; i < MAX_OPEN; i++) chats.push(await open(m.provider));
-	await assert.rejects(open(m.provider), /chats are open here, the most at once/);
+	for (let i = 0; i < 10; i++) chats.push(await open(m.provider));
+	assert.equal((await m.provider.running()).sessions.length, 10);
 	for (const c of chats) {
 		c.close();
 		await c.flush();
@@ -339,4 +339,109 @@ test('a module of a model is its adapter; when it is replaced its provider leave
 	assert.equal(chat.session.state, 'closed');
 	assert.ok(agents[0]!.killed.length > 0);
 	assert.equal(process.listenerCount('exit'), listeners);
+});
+
+test('segments: a folded part of the chat is left out of a new session of the model, and only then', async () => {
+	const m = plainModel();
+	const chat = await open(m.provider, {}, {...io, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))});
+	const call = async (args: Record<string, unknown>): Promise<string> => {
+		const agent = m.agents.at(-1)!;
+		const server = agent.received.find(r => r.method === 'session/new')!.params.mcpServers[0];
+		const own = agent.handlers['session/prompt']!;
+		let text = '';
+		agent.handlers['session/prompt'] = (p, msg) => {
+			agent.handlers['session/prompt'] = own;
+			void mcp(server, 'tools/call', {name: 'segments', arguments: args}).then(r => {
+				text = r.result.content[0].text;
+				own(p, msg);
+			});
+			return undefined;
+		};
+		await say(chat.session, 'tidy up');
+		return text;
+	};
+	await say(chat.session, 'the red door');
+	await say(chat.session, 'the blue window');
+	const first = chat.session.sessionId!;
+	assert.match(await call({action: 'split', parts: [{from: 1, title: 'Door'}, {from: 2, title: 'Window'}]}), /1 · "Door"/);
+	assert.match(await call({action: 'fold', parts: [{from: 1, summary: 'It is red.'}]}), /Folded: 1/);
+	const prompts = await m.provider.prompts(first);
+	await say(chat.session, 'still warm');
+	assert.equal(m.agents.length, 1);
+
+	const later = Date.now() + 60 * 60_000;
+	const {now} = Date;
+	Date.now = () => later;
+	try {
+		await say(chat.session, 'after a pause');
+	} finally {
+		Date.now = now;
+	}
+	assert.equal(m.agents.length, 2);
+	const next = chat.session.sessionId!;
+	assert.notEqual(next, first);
+	const told = m.agents[1]!.received.find(r => r.method === 'session/prompt')!.params.prompt[0].text as string;
+	assert.match(told, /\[Folded segment of this chat, messages 1 "Door"\. It is red\./);
+	assert.match(told, /the blue window/);
+	assert.doesNotMatch(told, /the red door/);
+	// The user has the whole chat still, under its new id.
+	assert.deepEqual((await m.provider.prompts(next)).slice(0, prompts.length), prompts);
+	assert.deepEqual(await m.provider.prompts(first), []);
+	assert.equal(await m.provider.lastSession(), next);
+
+	assert.match(await call({action: 'unfold', parts: [{from: 1}]}), /^\[Unfolded segment 1 "Door"\]\nUser: the red door\n\nYou: did the red door$/);
+	assert.equal(m.agents.length, 2);
+	chat.close();
+	await chat.flush();
+
+	const copy = await open(m.provider, {resume: next, fork: true});
+	await say(copy.session, 'in the copy');
+	const seed = m.agents[2]!.received.find(r => r.method === 'session/prompt')!.params.prompt[0].text as string;
+	assert.match(seed, /the red door/);
+	copy.close();
+	await copy.flush();
+});
+
+test('a chat in short: what the model holds of it, asked of a process of its own; the chat it went on from stays known', async () => {
+	const m = plainModel();
+	const chat = await open(m.provider);
+	const carry = formatCarry('Old', 'the door is red');
+	await new Promise<void>(resolve => {
+		chat.session.subscribe((e: ChatEvent) => e.type === 'turn-end' && resolve());
+		chat.session.send('one', {context: carry});
+	});
+	const id = chat.session.sessionId!;
+	assert.equal(await m.provider.summarize!(id, {origin: 'user'}), '{"verdict":"allow"}');
+	assert.match(m.asked.at(-1)!, /the door is red\n\nUser: one\n\nAssistant: did one\n<\/earlier-chat>/);
+	assert.equal(m.agents.length, 2);
+	assert.deepEqual(await m.provider.history(id), [{role: 'user', text: 'one'}, {role: 'assistant', text: 'did one'}]);
+	await say(chat.session, 'two');
+	const [first, second] = (await m.provider.prompts(id)).map(p => p.uuid);
+	m.store.segments.write(id, {marks: [{at: first!, title: 'A', state: 'deleted'}, {at: second!, title: 'B', state: 'open'}]});
+	await m.provider.summarize!(id, {origin: 'user'});
+	assert.match(m.asked.at(-1)!, /^<earlier-chat>\nUser: two\n\nAssistant: did two\n<\/earlier-chat>/);
+	chat.close();
+	await chat.flush();
+});
+
+test('a deleted segment is erased from the record when the chat goes on without it', async () => {
+	const m = plainModel();
+	const chat = await open(m.provider, {}, {...io, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))});
+	for (const text of ['the red door', 'the blue window', 'the green wall']) await say(chat.session, text);
+	const id = chat.session.sessionId!;
+	const uuids = (await m.provider.prompts(id)).map(p => p.uuid);
+	m.store.segments.write(id, {marks: [{at: uuids[0]!, title: 'Door', state: 'deleted'}, {at: uuids[1]!, title: 'Window', state: 'folded'}, {at: uuids[2]!, title: 'Wall', state: 'open'}], force: true});
+	await say(chat.session, 'go on');
+	const next = chat.session.sessionId!;
+	assert.notEqual(next, id);
+	const told = m.agents[1]!.received.find(r => r.method === 'session/prompt')!.params.prompt[0].text as string;
+	assert.doesNotMatch(told, /red door/);
+	assert.match(told, /messages 1 "Window"/);
+	assert.deepEqual((await m.provider.history(next)).map(h => h.text), ['the blue window', 'did the blue window', 'the green wall', 'did the green wall', 'go on', 'did go on']);
+	assert.deepEqual(m.store.segments.read(next), {marks: [{at: uuids[1]!, title: 'Window', state: 'folded'}, {at: uuids[2]!, title: 'Wall', state: 'open'}]});
+	assert.equal(await m.provider.title(next), 'the red door');
+	const text = readdirSync(m.dataDir, {recursive: true, withFileTypes: true}).filter(f => f.isFile()).map(f => readFileSync(path.join(f.parentPath, f.name), 'utf8')).join('');
+	assert.doesNotMatch(text, /did the red door/);
+	chat.close();
+	await chat.flush();
 });

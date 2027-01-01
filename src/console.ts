@@ -19,14 +19,15 @@ import {
 	readOutput,
 	type OutputStore,
 } from './deps/core.js';
+import {SEGMENTS_TOOL, segmentsSpec} from './segments.js';
 import {SKILL_TOOL, type Skills} from './skills.js';
 
 // Yena's console commands as tools of the chat: an MCP server on the loopback interface, one per start of the CLI,
-// named in session/new. The same three tools the claude module gives, one that changes the user's instructions and one
-// that reads yena's skills, which the CLI's own tools cannot reach.
+// named in session/new. The same three tools the claude module gives, one that changes the user's instructions, one that
+// reads yena's skills, which the CLI's own tools cannot reach, and one that folds parts of the chat.
 
 export const EDIT_TOOL = 'edit_instructions';
-export const CONSOLE_TOOLS = ['list_commands', 'run_command', 'read_output', EDIT_TOOL, SKILL_TOOL] as const;
+export const CONSOLE_TOOLS = ['list_commands', 'run_command', 'read_output', EDIT_TOOL, SKILL_TOOL, SEGMENTS_TOOL] as const;
 export type ConsoleTool = (typeof CONSOLE_TOOLS)[number];
 export const isConsoleTool = (v: string): v is ConsoleTool => (CONSOLE_TOOLS as readonly string[]).includes(v);
 
@@ -81,7 +82,7 @@ export type ConsoleToolsDeps = {
 };
 
 /** Runs one of the three tools; the arguments are checked here, for a CLI may send any. */
-export type ConsoleTools = {call(name: Exclude<ConsoleTool, typeof EDIT_TOOL | typeof SKILL_TOOL>, args: Args, signal: AbortSignal): Promise<ToolResult>};
+export type ConsoleTools = {call(name: Exclude<ConsoleTool, typeof EDIT_TOOL | typeof SKILL_TOOL | typeof SEGMENTS_TOOL>, args: Args, signal: AbortSignal): Promise<ToolResult>};
 
 type LineOutcome = {line: string; status: CommandRunStatus | 'skipped'; text: string};
 
@@ -132,9 +133,11 @@ export function createConsoleTools(deps: ConsoleToolsDeps): ConsoleTools {
 		let buffered = 0;
 		let release: (() => void) | undefined;
 		let skip: string | undefined;
+		// The user may answer hours later: that time is not the commands'.
+		let waited = 0;
 		for (const raw of lines) {
 			const line = raw.trim();
-			const left = started + timeoutMs - now();
+			const left = started + waited + timeoutMs - now();
 			if (skip === undefined && signal.aborted) skip = 'not run: the call was aborted';
 			if (skip === undefined && left < 1000) skip = 'not run: the batch ran out of time';
 			if (skip !== undefined) {
@@ -147,7 +150,15 @@ export function createConsoleTools(deps: ConsoleToolsDeps): ConsoleTools {
 			} else {
 				try {
 					release ??= deps.hold?.();
-					const {confirm, notes = []} = deps.line(line, signal);
+					const {confirm: ask, notes = []} = deps.line(line, signal);
+					const confirm: typeof ask = async req => {
+						const asked = now();
+						try {
+							return await ask(req);
+						} finally {
+							waited += now() - asked;
+						}
+					};
 					const result = await bridge.run({line, caller: 'yena', confirm, timeoutMs: left, signal});
 					outcome = {line, status: result.status, text: [shown(result, () => buffered++), ...notes].join('\n')};
 				} catch (err) {
@@ -240,14 +251,16 @@ export function callSkill(skills: Skills | undefined, args: Args): ToolResult {
 	return fail(file ? 'The skill has no such file.' : list === undefined ? 'There are no skills.' : `There is no such skill. The skills:\n${list}`);
 }
 
-// alias: the name the model knows the instructions by, when the chat may change them; skills: their list, if any.
-export const consoleToolSpecs = (alias?: string, skills?: string): ToolSpec[] => [
+// alias: the name the model knows the instructions by, when the chat may change them; skills: their list, if any;
+// segments: the chat can be folded.
+export const consoleToolSpecs = (alias?: string, skills?: string, segments = false): ToolSpec[] => [
 	...(['list_commands', 'run_command', 'read_output'] as const).map(name => ({
 		...COMMAND_TOOLS[name],
 		annotations: name === 'run_command' ? {destructiveHint: true} : {readOnlyHint: true},
 	})),
 	...(alias === undefined ? [] : [editSpec(alias)]),
 	...(skills === undefined ? [] : [skillSpec(skills)]),
+	...(segments ? [segmentsSpec] : []),
 ];
 
 export type McpServerEntry = {type: 'http'; name: string; url: string; headers: {name: string; value: string}[]};
