@@ -55,6 +55,8 @@ export type AcpSessionOptions = {
 		call(sessionId: string, args: Rec): ToolResult;
 		renew(sessionId: string, context: {used: number; limit?: number} | undefined): string | undefined;
 	};
+	// The chat gets a tool to keep its plan with.
+	planTool?: boolean;
 	// Where a prompt of the chat stands in yena's record.
 	promptAt?: (sessionId: string, uuid: string) => {index: number; total: number} | undefined;
 	// Auto mode: what looks at an action first, and what it may not decide.

@@ -626,3 +626,46 @@ test('what a finished tool call gave back is told to the adapter', async () => {
 	assert.deepEqual(told, ['ls: x: Operation not permitted', 'Terminal error: IO Error: spawn shell in /app: Operation not permitted (os error 1)']);
 	session.close();
 });
+
+// A turn in which the model writes its plan with the tool, as Gemini reports such a call.
+const planTurn = (agent: FakeAgent, ...calls: unknown[]) => async (_params: unknown, msg: {id?: number | string}): Promise<void> => {
+	const [entry] = agent.received.find(m => m.method === 'session/new')!.params.mcpServers;
+	const texts: string[] = [];
+	for (const [i, args] of calls.entries()) {
+		agent.update({sessionUpdate: 'tool_call', toolCallId: `p${i}`, title: `${entry.name}__update_plan`, status: 'pending', rawInput: args});
+		const {result} = await mcp(entry, 'tools/call', {name: 'update_plan', arguments: args});
+		texts.push(result.content[0].text);
+		agent.update({sessionUpdate: 'tool_call_update', toolCallId: `p${i}`, status: result.isError ? 'failed' : 'completed', content: [{type: 'content', content: {type: 'text', text: result.content[0].text}}]});
+	}
+	agent.update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: texts.join('|')}});
+	agent.reply(msg.id!, {stopReason: 'end_turn'});
+};
+
+test('a CLI without a plan of its own keeps one with the tool of yena; the user sees the steps, not the calls', async () => {
+	const agent = new FakeAgent();
+	const {session, events} = make(agent, {planTool: true, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))});
+	const step = (content: string, status: string) => ({content, status});
+	agent.handlers['session/prompt'] = (p, msg) =>
+		void planTurn(agent, {steps: [step('Read', 'in_progress'), step('Write', 'later')]}, {steps: 'Read'}, {steps: [{}, 5]}, {steps: [step('Read', 'completed'), step('Write', 'completed')]}, {steps: []})(p, msg);
+	session.send('go');
+	await turnEnd(events);
+	const ui = events.flatMap(e => (e.type === 'ui' ? [e.event] : []));
+	assert.deepEqual(ui.flatMap(e => (e.kind === 'plan' ? [e.items] : [])), [[step('Read', 'in_progress'), step('Write', 'pending')], [step('Read', 'completed'), step('Write', 'completed')], []]);
+	assert.ok(shownTools(events).filter(e => e.kind === 'tool-use').every(e => e.kind === 'tool-use' && e.name === 'TodoWrite'), 'a call the chat knows for a plan');
+	const said = ui.find(e => e.kind === 'text');
+	assert.ok(said?.kind === 'text');
+	assert.equal(said.text, 'The user sees the plan: 0 of 2 done.|Give steps: a list of {content, status}.|Give steps: a list of {content, status}.|The plan is done.|There is no plan now.');
+	assert.deepEqual(session.plan, []);
+	assert.ok(!events.some(e => e.type === 'permission-requested'));
+	session.close();
+});
+
+test('the tool for a plan is only there for a CLI that needs it', async () => {
+	const agent = new FakeAgent();
+	const {session} = make(agent, {commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))});
+	await session.start();
+	const [entry] = agent.received.find(m => m.method === 'session/new')!.params.mcpServers;
+	const names = (await mcp(entry, 'tools/list', {})).result.tools.map((t: {name: string}) => t.name);
+	assert.ok(names.includes('run_command') && !names.includes('update_plan'));
+	session.close();
+});

@@ -148,6 +148,8 @@ export interface ModelAdapter<S extends SignIn = SignIn> {
 	readonly alias?: string;
 	/** Files of its own that are closed to its chats, or only readable; `asksReadOnly`: an ask gets a policy that writes nothing. */
 	readonly own?: {denied?: string[]; readOnly?: string[]; asksReadOnly?: boolean};
+	/** Its CLI tells no plan over ACP, so its chats get a tool of yena's to keep one with. */
+	readonly planTool?: boolean;
 	/** Hides the keys of this model in a text. */
 	redact(text: string): string;
 	/** Throws when a run could not sign in. `unattended`: nobody is there (a schedule, another module). */

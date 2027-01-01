@@ -40,6 +40,7 @@ Implement `ModelAdapter`:
 | `tiers` | Its model for each strength (light, standard, strong, max) |
 | `ChatPolicy.without` (given to `prepare`) | Kinds of tools the chat was not given. The connector refuses their requests; close them in the CLI's own settings too, so that the model does not see them |
 | `ChatPolicy.given` (given to `prepare`) | The only projects and knowledge the chat was given; the rest is in `deny` already. A CLI that reads only its workspace needs them added to it |
+| `planTool` | Its CLI tells no plan over ACP: its chats get yena's tool `update_plan` (`src/plan.ts`). Turn off the CLI's own tool for a plan, which nobody would see |
 | `admit`, `signIn` | Whether and how a run signs in. A subscription must refuse unattended runs |
 | `prepare` | How the CLI starts under a `ChatPolicy`: turn the policy into the CLI's own config and sandbox |
 | `redact` | Hides its keys in a text |

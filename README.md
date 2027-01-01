@@ -31,6 +31,7 @@ No provider has an advantage. The limits, the origins, the console questions and
 | What a chat may touch | `gather.ts`, `paths.ts` |
 | yena's console as tools | `console.ts` |
 | Segments of a chat | `segments.ts` |
+| A plan, for a CLI that tells none | `plan.ts` |
 | Auto mode | `auto.ts`, `aside.ts` |
 | Module chats (clan) | `table.ts`, `aside.ts` |
 | `YENA.md` and skills | `instructions.ts`, `skills.ts` |

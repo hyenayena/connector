@@ -2,11 +2,13 @@ import type {Logger} from '../../../../src/api.js';
 import type {Dialect, ImageStore, Rec, ServerCall} from '../adapter.js';
 import {isConsoleTool, type ConsoleTool} from '../console.js';
 import {CONSOLE_SERVER_NAME, type TurnStats, type UiEvent} from '../deps/chat.js';
+import {PLAN_TOOL} from '../plan.js';
 import {canonicalTool, readToolCall, str, toolResultText, type Canonical, type ToolCall} from '../map.js';
 
 const MAX_TOOLS = 512;
 
-const consoleCanonical = (tool: ConsoleTool, input: Rec): Canonical => ({name: `mcp__${CONSOLE_SERVER_NAME}__${tool}`, input});
+// A plan goes by the name of Claude's own tool for it: the chat shows the steps, not the call.
+const consoleCanonical = (tool: ConsoleTool, input: Rec): Canonical => (tool === PLAN_TOOL ? {name: 'TodoWrite', input: {todos: input['steps'] ?? []}} : {name: `mcp__${CONSOLE_SERVER_NAME}__${tool}`, input});
 
 export type AnswerDeps = {
 	ui(event: UiEvent): void;
