@@ -239,6 +239,7 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 			...(kind !== 'ask' && {admitTurn}),
 			promptAt: (id, uuid) => store.promptAt(id, uuid),
 			...(works && record && {segments}),
+			...(works && adapter.planTool && {planTool: true}),
 			hooks: {
 				renewed: (old, id) => store.renew(old, id),
 				forked: id => from && store.fork(from.source, id, from.until, 'fork' in from),
@@ -357,6 +358,7 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 		modes: abilities.tools ? ['default', 'acceptEdits', 'plan', 'auto'] : ['default'],
 		...(abilities.tools && {profiles: true as const}),
 		workspaces: true,
+		closesReads: true,
 		redact,
 
 		admit: async origin => {

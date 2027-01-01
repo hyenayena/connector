@@ -46,6 +46,7 @@ import type {AcpSessionOptions} from './session/options.js';
 import {promptBlocks, type PromptBlock} from './session/prompt.js';
 import {Questions} from './session/questions.js';
 import {commandRequest, editRequest, toolRequest, whyAsked} from './session/requests.js';
+import {PLAN_TOOL, stepsOf} from './plan.js';
 import {SEGMENTS_TOOL} from './segments.js';
 import {SKILL_TOOL} from './skills.js';
 import {TABLE_SERVER, type Table} from './table.js';
@@ -225,7 +226,7 @@ export class AcpSession implements ChatSession {
 		const server = table
 			? await startConsoleServer({name: TABLE_SERVER, tools: table.tools, call: (name, args, signal) => this.traced(() => this.tableCall(table, name, args, signal)), log: this.opts.log})
 			: this.consoleTools
-				? await startConsoleServer({name: consoleServerName(), tools: consoleToolSpecs(this.opts.instructionsFile && this.alias, this.opts.skills?.list(), this.opts.segments !== undefined), call: (name, args, signal) => this.traced(() => this.consoleCall(name, args, signal)), log: this.opts.log})
+				? await startConsoleServer({name: consoleServerName(), tools: consoleToolSpecs(this.opts.instructionsFile && this.alias, this.opts.skills?.list(), this.opts.segments !== undefined, this.opts.planTool), call: (name, args, signal) => this.traced(() => this.consoleCall(name, args, signal)), log: this.opts.log})
 				: undefined;
 		if (this.isClosed()) {
 			server?.close();
@@ -592,12 +593,26 @@ export class AcpSession implements ChatSession {
 		this.busy++;
 		try {
 			if (name === SKILL_TOOL) return callSkill(this.opts.skills, args);
+			if (name === PLAN_TOOL) return this.updatePlan(args);
 			if (name === SEGMENTS_TOOL) return this.opts.segments!.call(this.sessionId!, args);
 			return name === EDIT_TOOL ? await this.editInstructions(args, signal) : await this.consoleTools.call(name, args, signal);
 		} finally {
 			this.busy--;
 			if (this.turn) this.armSilence();
 		}
+	}
+
+	private updatePlan(args: Record<string, unknown>): ToolResult {
+		const steps = stepsOf(args);
+		if (!steps) return {content: [{type: 'text', text: 'Give steps: a list of {content, status}.'}], isError: true};
+		this.showPlan(steps);
+		const left = steps.filter(s => s.status !== 'completed').length;
+		return {content: [{type: 'text', text: steps.length === 0 ? 'There is no plan now.' : left === 0 ? 'The plan is done.' : `The user sees the plan: ${steps.length - left} of ${steps.length} done.`}]};
+	}
+
+	private showPlan(items: PlanItem[]): void {
+		this.plan = items;
+		this.ui({kind: 'plan', items: [...items]});
 	}
 
 	// The instructions hold for every model, so the user confirms each change; only acceptEdits stands for that, as it does
@@ -771,9 +786,7 @@ export class AcpSession implements ChatSession {
 				if (this.turn && !this.opts.table) this.answer.onToolCall(update, this.turn.stats);
 				return;
 			case 'plan':
-				this.plan = readPlan(update['entries']);
-				this.ui({kind: 'plan', items: [...this.plan]});
-				return;
+				return this.showPlan(readPlan(update['entries']));
 			case 'available_commands_update':
 				this.commands = readCommands(update['availableCommands']);
 				return;

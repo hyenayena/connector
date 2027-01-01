@@ -41,6 +41,7 @@ export {
 	type SegmentState,
 	type SegmentTurn,
 } from './segments.js';
+export {PLAN_RULE, PLAN_TOOL} from './plan.js';
 export {SKILL_TOOL, type Skills} from './skills.js';
 export {alwaysAsk, commandKey, CONSOLE_TOOLS, createConsoleTools, neverAlways, type ConsoleTools, type LineRun, type ToolResult} from './console.js';
 export {loadProjectAccess, type ProjectAccess, type ProjectAccessReader} from './deps/project.js';

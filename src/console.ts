@@ -19,15 +19,16 @@ import {
 	readOutput,
 	type OutputStore,
 } from './deps/core.js';
+import {PLAN_TOOL, planSpec} from './plan.js';
 import {SEGMENTS_TOOL, segmentsSpec} from './segments.js';
 import {SKILL_TOOL, type Skills} from './skills.js';
 
 // Yena's console commands as tools of the chat: an MCP server on the loopback interface, one per start of the CLI,
 // named in session/new. The same three tools the claude module gives, one that changes the user's instructions, one that
-// reads yena's skills, which the CLI's own tools cannot reach, and one that folds parts of the chat.
+// reads yena's skills, which the CLI's own tools cannot reach, one that folds parts of the chat, and one that keeps a plan.
 
 export const EDIT_TOOL = 'edit_instructions';
-export const CONSOLE_TOOLS = ['list_commands', 'run_command', 'read_output', EDIT_TOOL, SKILL_TOOL, SEGMENTS_TOOL] as const;
+export const CONSOLE_TOOLS = ['list_commands', 'run_command', 'read_output', EDIT_TOOL, SKILL_TOOL, SEGMENTS_TOOL, PLAN_TOOL] as const;
 export type ConsoleTool = (typeof CONSOLE_TOOLS)[number];
 export const isConsoleTool = (v: string): v is ConsoleTool => (CONSOLE_TOOLS as readonly string[]).includes(v);
 
@@ -82,7 +83,7 @@ export type ConsoleToolsDeps = {
 };
 
 /** Runs one of the three tools; the arguments are checked here, for a CLI may send any. */
-export type ConsoleTools = {call(name: Exclude<ConsoleTool, typeof EDIT_TOOL | typeof SKILL_TOOL | typeof SEGMENTS_TOOL>, args: Args, signal: AbortSignal): Promise<ToolResult>};
+export type ConsoleTools = {call(name: Exclude<ConsoleTool, typeof EDIT_TOOL | typeof SKILL_TOOL | typeof SEGMENTS_TOOL | typeof PLAN_TOOL>, args: Args, signal: AbortSignal): Promise<ToolResult>};
 
 type LineOutcome = {line: string; status: CommandRunStatus | 'skipped'; text: string};
 
@@ -252,8 +253,8 @@ export function callSkill(skills: Skills | undefined, args: Args): ToolResult {
 }
 
 // alias: the name the model knows the instructions by, when the chat may change them; skills: their list, if any;
-// segments: the chat can be folded.
-export const consoleToolSpecs = (alias?: string, skills?: string, segments = false): ToolSpec[] => [
+// segments: the chat can be folded; plan: the CLI tells no plan of its own.
+export const consoleToolSpecs = (alias?: string, skills?: string, segments = false, plan = false): ToolSpec[] => [
 	...(['list_commands', 'run_command', 'read_output'] as const).map(name => ({
 		...COMMAND_TOOLS[name],
 		annotations: name === 'run_command' ? {destructiveHint: true} : {readOnlyHint: true},
@@ -261,6 +262,7 @@ export const consoleToolSpecs = (alias?: string, skills?: string, segments = fal
 	...(alias === undefined ? [] : [editSpec(alias)]),
 	...(skills === undefined ? [] : [skillSpec(skills)]),
 	...(segments ? [segmentsSpec] : []),
+	...(plan ? [planSpec] : []),
 ];
 
 export type McpServerEntry = {type: 'http'; name: string; url: string; headers: {name: string; value: string}[]};
