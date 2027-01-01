@@ -22,16 +22,16 @@ const load = async (): Promise<Partial<typeof Public> | undefined> => {
 	}
 };
 
-export type RulesPolicy = {resolvePolicy(req: PolicyRequest): Promise<PathPolicy>};
+export type RulesPolicy = {resolvePolicy(req: PolicyRequest): Promise<PathPolicy>; /** Missing in a rules module older than 0.2.7. */ reachOf?: typeof Public.reachOf};
 
 // The rules module decides what a chat may touch. Not installed: undefined, and the chat runs with no tools at all.
 // Installed but unable to say (too old, broken): an error, so no chat runs on a guess.
 export async function loadRulesPolicy(): Promise<RulesPolicy | undefined> {
-	const mod = (await load()) as {resolvePolicy?: unknown} | undefined;
+	const mod = (await load()) as {resolvePolicy?: unknown; reachOf?: typeof Public.reachOf} | undefined;
 	if (mod === undefined) return undefined;
 	if (typeof mod.resolvePolicy !== 'function') throw new Error('The rules module cannot say what the chat may touch (update it: mod install rules)');
 	const resolve = mod.resolvePolicy as RulesPolicy['resolvePolicy'];
-	return {resolvePolicy: req => resolve(req)};
+	return {resolvePolicy: req => resolve(req), ...(mod.reachOf && {reachOf: mod.reachOf})};
 }
 
 /** The whole rules module, for the tests that run its conformance kit against this provider's enforcement. */

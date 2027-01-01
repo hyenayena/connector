@@ -357,6 +357,7 @@ export function createModelProvider<S extends SignIn>(adapter: ModelAdapter<S>, 
 		modes: abilities.tools ? ['default', 'acceptEdits', 'plan', 'auto'] : ['default'],
 		...(abilities.tools && {profiles: true as const}),
 		workspaces: true,
+		closesReads: true,
 		redact,
 
 		admit: async origin => {
